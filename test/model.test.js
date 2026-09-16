@@ -141,6 +141,42 @@ test("unknown status codes degrade gracefully", () => {
   assert.equal(Model.normalizeDelivery({ tracking_number: "X1" }, {}).description, "X1")
 })
 
+test("carrier information received does not claim physical receipt of a package", () => {
+  assert.equal(Model.statusFor(8).label, "Info received")
+})
+
+test("malformed JSON field types cannot throw during response normalization", () => {
+  const wrongType = { toString: null, valueOf: null }
+  const r = Model.parseResponse(response([
+    { carrier_code: wrongType, tracking_number: wrongType, description: wrongType,
+      status_code: wrongType, date_expected: wrongType,
+      events: [{ event: wrongType, location: "Depot", date: wrongType }] },
+    []
+  ], { error: wrongType, message: wrongType }), {})
+  assert.equal(r.ok, true)
+  assert.equal(r.deliveries.length, 1, "arrays are not delivery objects")
+  assert.equal(r.deliveries[0].description, "Untitled delivery")
+  assert.equal(r.deliveries[0].status, "Unknown")
+  assert.equal(r.deliveries[0].events[0].date, null)
+  for (const code of ["2garbage", "4.5", 4.5, [], wrongType])
+    assert.equal(Model.statusFor(code).label, "Unknown")
+})
+
+test("invalid epoch timestamps fall back to dates instead of displaying NaN", () => {
+  const d = Model.normalizeDelivery({ timestamp_expected: 1e100, timestamp_expected_end: Infinity,
+    date_expected: "2026-08-28 10:00:00", date_expected_end: "2026-08-28 14:00:00" }, {})
+  assert.equal(Model.formatEta(d, NOW), "Today 10:00–14:00")
+  const r = Model.parseResponse('{"ok":true,"fetchedAt":1e309,"deliveries":[]}', {})
+  assert.equal(r.fetchedAt, 0)
+})
+
+test("carrier lookup ignores inherited object properties", () => {
+  assert.equal(Model.carrierName("constructor", {}), "CONSTRUCTOR")
+  assert.equal(Model.carrierName("toString", {}), "TOSTRING")
+  const map = Model.parseCarriers('{"__proto__":{"name":"Example"},"au":{"name":"Australia Post"}}')
+  assert.equal(Model.carrierName("__proto__", map), "Example")
+})
+
 // ---- Hostile input -----------------------------------------------------------
 // Everything Parcel returns is relayed from carrier systems. These cover the
 // half of that defence that lives here; the other half is textFormat:
