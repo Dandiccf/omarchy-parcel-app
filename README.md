@@ -154,7 +154,7 @@ cd ~/.config/omarchy/plugins/io.github.zuccs.parcel
 
 omarchy plugin validate .
 qmllint -I "$OMARCHY_PATH/shell" *.qml   # note: qmllint 1.0 rejects `function x(): void`, as it does on first-party Weather
-node --test test/*.test.js           # Model.js is plain JS and unit-tested
+node --test test/*.test.js           # model, panel refresh, and API bridge regression tests
 PARCEL_API_KEY=… bin/parcel-api deliveries active --max-age 0 | jq   # bridge without a keyring
 ```
 
@@ -162,6 +162,10 @@ Saving files under `~/.config/omarchy/plugins/` hot-reloads most plugin kinds,
 but bar-widget QML is currently cached until the shell restarts
 ([basecamp/omarchy#8555](https://github.com/basecamp/omarchy/issues/8555)) —
 run `omarchy-restart-shell` after editing `BarWidget.qml` or `Panel.qml`.
+
+Tests run on Linux with Node.js, Bash, `jq`, and the standard command-line tools
+listed above. Bridge tests use a fake `curl` and temporary state directories;
+they never contact Parcel or read your API key or cached deliveries.
 
 Layout:
 
@@ -174,7 +178,7 @@ bin/parcel-api    the only code that touches the network or the API key
 data/carriers.json  bundled carrier code → name snapshot; `bin/parcel-api carriers --refresh`
                   caches a newer list in ~/.local/state/omarchy/parcel/, which the widget
                   prefers on its next shell start
-test/             node:test suite for Model.js
+test/             node:test suites for the model, panel refresh, and API bridge
 ```
 
 ## Roadmap
