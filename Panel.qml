@@ -40,8 +40,14 @@ Panel {
   }
 
   function close() {
-    setCenterHoverRevealSuppressed(false)
-    root.controller.hide()
+    try {
+      setCenterHoverRevealSuppressed(false)
+    } catch (error) {
+      console.warn("Parcel: could not reset center hover reveal suppression:", error)
+    } finally {
+      // Bar API failures must never leave the keyboard/pointer overlay open.
+      root.controller.hide()
+    }
   }
 
   function toggle() {
@@ -56,7 +62,9 @@ Panel {
   }
 
   function setCenterHoverRevealSuppressed(value) {
-    if (root.bar && "centerHoverRevealSuppressed" in root.bar)
+    if (root.bar && typeof root.bar.setCenterHoverRevealSuppressed === "function")
+      root.bar.setCenterHoverRevealSuppressed(value)
+    else if (root.bar && "centerHoverRevealSuppressed" in root.bar)
       root.bar.centerHoverRevealSuppressed = value
   }
 
@@ -84,6 +92,7 @@ Panel {
   property double fetchedAt: 0
   property bool refreshing: false
   property bool everLoaded: false
+  property string displayedMode: ""
   property int cursor: 0
   property int expandedIndex: -1
   property var now: new Date()
@@ -146,9 +155,24 @@ Panel {
     }
     root.lastRaw = raw
     if (parsed.ok) {
-      if (root.everLoaded && root.notificationsEnabled && !parsed.cached)
+      var responseMode = parsed.mode || root.filterMode
+      if (root.everLoaded && root.displayedMode === responseMode
+          && root.notificationsEnabled && !parsed.cached && !parsed.stale)
         root.notify(Model.diffStatuses(root.deliveries, parsed.deliveries))
+      // Status changes can reorder rows. Keep focus and the expanded timeline
+      // on the same shipment, so copying a tracking number remains predictable.
+      var selected = root.deliveries[root.cursor]
+      var expanded = root.deliveries[root.expandedIndex]
+      var selectedIndex = -1
+      var expandedIndex = -1
+      for (var i = 0; i < parsed.deliveries.length; i++) {
+        if (selected && parsed.deliveries[i].key === selected.key) selectedIndex = i
+        if (expanded && parsed.deliveries[i].key === expanded.key) expandedIndex = i
+      }
       root.deliveries = parsed.deliveries
+      root.cursor = selectedIndex >= 0 ? selectedIndex : Math.max(0, Math.min(root.cursor, root.deliveries.length - 1))
+      root.expandedIndex = expandedIndex
+      root.displayedMode = responseMode
       root.fetchedAt = parsed.fetchedAt
       root.stale = parsed.stale
       root.errorCode = parsed.stale ? parsed.error : ""

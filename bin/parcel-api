@@ -221,6 +221,12 @@ response_body() {
   return 0
 }
 
+# jq normally accepts a stream of JSON values. The bridge protocol requires
+# exactly one object, both for HTTP responses and for on-disk caches.
+read_json_object() {
+  jq -ces 'select(length == 1) | .[0] | select(type == "object")' 2>/dev/null
+}
+
 file_age() { # <path> → seconds since modification, or a huge number
   local now mtime
   now="$(date +%s)"
@@ -248,13 +254,25 @@ emit_cache() { # <cache-path> <jq-filter> [jq-args...]
   local path="$1" filter="$2" out
   shift 2
   usable_cache "$path" || return 1
-  out="$(cache_bytes "$path" | jq -c "$@" "$filter" 2>/dev/null)" || return 1
+  out="$(cache_bytes "$path" | read_json_object | jq -ce "$@" "$filter" 2>/dev/null)" || return 1
   [[ -n "$out" && "$out" != *$'\n'* ]] || return 1
   printf '%s\n' "$out"
 }
 
+emit_deliveries_cache() { # <cache-path> <jq-filter> [jq-args...]
+  local path="$1" filter="$2" mode="${1##*/}"
+  shift 2
+  mode="${mode#deliveries-}"
+  mode="${mode%.json}"
+  emit_cache "$path" '
+    select(.ok == true and .mode == $mode
+      and (.fetchedAt | type) == "number" and .fetchedAt > 0
+      and (.deliveries | type) == "array")
+    | . + {cached:true} | '"$filter" --arg mode "$mode" "$@"
+}
+
 serve_cache_or_fail() { # <cache-path> <error-code> <message>
-  if emit_cache "$1" '. + {stale:true, error:$code, message:$message}' --arg code "$2" --arg message "$3"; then
+  if emit_deliveries_cache "$1" '. + {stale:true, error:$code, message:$message}' --arg code "$2" --arg message "$3"; then
     exit 0
   fi
   fail "$2" "$3"
@@ -266,13 +284,15 @@ cmd_deliveries() {
   while (($#)); do
     case "$1" in
       active|recent) mode="$1" ;;
-      --max-age) shift; max_age="${1:-0}" ;;
+      --max-age) (($# >= 2)) || usage; shift; max_age="$1" ;;
       --max-age=*) max_age="${1#--max-age=}" ;;
       *) usage ;;
     esac
     shift
   done
-  [[ "$max_age" =~ ^[0-9]+$ ]] || usage
+  # Bound the arithmetic and interpret leading zeroes as decimal, not octal.
+  [[ "$max_age" =~ ^[0-9]{1,9}$ ]] || usage
+  max_age=$((10#$max_age))
 
   ensure_state_dir
   local cache="$STATE_DIR/deliveries-$mode.json"
@@ -295,7 +315,7 @@ cmd_deliveries() {
   (( effective_max_age < 10 )) && effective_max_age=10
   # An unparseable cache falls through to a fetch instead of aborting.
   if usable_cache "$cache" && (( $(file_age "$cache") < effective_max_age )) \
-     && emit_cache "$cache" '. + {cached:true}'; then
+     && emit_deliveries_cache "$cache" '.'; then
     return 0
   fi
 
@@ -307,8 +327,6 @@ cmd_deliveries() {
   if (( $(file_size "$BODY_FILE") >= MAX_BYTES )); then
     serve_cache_or_fail "$cache" "too-large" "Parcel returned an oversized response."
   fi
-  body="$(response_body)"
-
   case "$HTTP_CODE" in
     200) ;;
     401|403) fail "auth" "Parcel rejected the API key (HTTP $HTTP_CODE). Re-create it at web.parcelapp.net and store it again." ;;
@@ -316,8 +334,10 @@ cmd_deliveries() {
     *) serve_cache_or_fail "$cache" "http-$HTTP_CODE" "Unexpected response from Parcel (HTTP $HTTP_CODE)." ;;
   esac
 
-  if ! jq -e 'type == "object"' <<<"$body" >/dev/null 2>&1; then
-    serve_cache_or_fail "$cache" "bad-response" "Parcel returned something that is not JSON."
+  body="$(response_body | read_json_object)" \
+    || serve_cache_or_fail "$cache" "bad-response" "Parcel returned something that is not a single JSON object."
+  if ! jq -e '.success | type == "boolean"' <<<"$body" >/dev/null 2>&1; then
+    serve_cache_or_fail "$cache" "bad-response" "Parcel returned an invalid success flag."
   fi
   if [[ "$(jq -r '.success' <<<"$body")" != "true" ]]; then
     local msg
@@ -357,13 +377,20 @@ cmd_add() {
   if ! request POST "$API/add-delivery/" "$payload"; then
     fail "network" "Could not reach api.parcel.app"
   fi
-  body="$(response_body)"
+  if (( $(file_size "$BODY_FILE") >= MAX_BYTES )); then
+    fail "too-large" "Parcel returned an oversized response."
+  fi
   case "$HTTP_CODE" in
     200) ;;
     401|403) fail "auth" "Parcel rejected the API key (HTTP $HTTP_CODE)." ;;
     429) fail "rate-limited" "Parcel add-delivery limit reached (20 per day)." ;;
     *) fail "http-$HTTP_CODE" "Unexpected response from Parcel (HTTP $HTTP_CODE)." ;;
   esac
+  body="$(response_body | read_json_object)" \
+    || fail "bad-response" "Parcel returned something that is not a single JSON object."
+  if ! jq -e '.success | type == "boolean"' <<<"$body" >/dev/null 2>&1; then
+    fail "bad-response" "Parcel returned an invalid success flag."
+  fi
   if [[ "$(jq -r '.success' <<<"$body" 2>/dev/null)" == "true" ]]; then
     jq -cn --arg t "$tracking" --arg c "$carrier" --arg d "$description" \
       '{ok:true, added:{tracking_number:$t, carrier_code:$c, description:$d}}'
@@ -383,8 +410,7 @@ cmd_carriers() {
        && [[ "$HTTP_CODE" == "200" ]] \
        && (( $(file_size "$BODY_FILE") < MAX_BYTES )); then
       local fresh
-      fresh="$(response_body)"
-      if jq -e 'type == "object"' <<<"$fresh" >/dev/null 2>&1; then
+      if fresh="$(response_body | read_json_object)"; then
         write_cache "$cache" "$fresh"
       fi
     fi

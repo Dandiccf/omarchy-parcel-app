@@ -16,7 +16,7 @@ var STATUS = {
   5: { code: 5, label: "Not found",           glyph: "󰋗", rank: 30, tone: "muted"  }, // md-help_circle
   6: { code: 6, label: "Failed attempt",      glyph: "󰀦", rank: 85, tone: "urgent" }, // md-alert
   7: { code: 7, label: "Exception",           glyph: "󰀨", rank: 80, tone: "urgent" }, // md-alert_circle
-  8: { code: 8, label: "Received by carrier", glyph: "󰏗", rank: 40, tone: "normal" }  // md-package_variant_closed
+  8: { code: 8, label: "Info received",       glyph: "󰏗", rank: 40, tone: "normal" }  // md-package_variant_closed; not yet physically received
 }
 
 var UNKNOWN_STATUS = { code: -1, label: "Unknown", glyph: "󰋗", rank: 0, tone: "muted" }
@@ -24,7 +24,9 @@ var UNKNOWN_STATUS = { code: -1, label: "Unknown", glyph: "󰋗", rank: 0, tone:
 var BAR_GLYPH = "󰏓" // md-package
 
 function statusFor(code) {
-  var n = parseInt(code, 10)
+  if (typeof code !== "number" && typeof code !== "string") return UNKNOWN_STATUS
+  if (typeof code === "string" && !/^\d+$/.test(code)) return UNKNOWN_STATUS
+  var n = Number(code)
   return STATUS.hasOwnProperty(n) ? STATUS[n] : UNKNOWN_STATUS
 }
 
@@ -53,7 +55,9 @@ var LINE_BREAKS = /[\r\n\t\u2028\u2029]+/g
 // <img src>. Text items in Panel.qml are pinned to Text.PlainText as well;
 // this is the half of that pair that survives leaving our own QML.
 function trim(s, limit) {
-  var out = String(s === undefined || s === null ? "" : s)
+  // JSON objects can shadow toString/valueOf, making String(value) throw.
+  // Nested objects and arrays are not text fields in the Parcel schema.
+  var out = String(typeof s === "string" || typeof s === "number" || typeof s === "boolean" ? s : "")
     .replace(CONTROL_CHARS, "")
     .replace(LINE_BREAKS, " ")
     .replace(/</g, "\u2039")
@@ -104,11 +108,12 @@ function parseCarriers(raw) {
     if (!data || typeof data !== "object") return {}
     var out = {}
     for (var code in data) {
+      if (!Object.prototype.hasOwnProperty.call(data, code)) continue
       var entry = data[code]
       var name = entry && typeof entry === "object" ? entry.name : entry
       if (typeof name === "string" && name) {
         var clean = trim(name)
-        if (clean) out[trim(code, MAX_CODE)] = clean
+        if (clean) Object.defineProperty(out, trim(code, MAX_CODE), { value: clean, enumerable: true, configurable: true })
       }
     }
     return out
@@ -122,12 +127,12 @@ function carrierName(code, carriers) {
   if (!c) return ""
   // parseCarriers already cleans the map it builds; clean again on the way out
   // so a map handed in from anywhere else cannot smuggle markup through.
-  if (carriers && carriers[c]) return trim(carriers[c])
+  if (carriers && Object.prototype.hasOwnProperty.call(carriers, c) && carriers[c]) return trim(carriers[c])
   return c.toUpperCase()
 }
 
 function normalizeEvent(raw) {
-  if (!raw || typeof raw !== "object") return null
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null
   var date = parseDate(raw.date)
   return {
     event: trim(raw.event),
@@ -138,8 +143,14 @@ function normalizeEvent(raw) {
   }
 }
 
+function dateFromTimestamp(value) {
+  if (typeof value !== "number" || value <= 0) return null
+  var date = new Date(value * 1000)
+  return isNaN(date.getTime()) ? null : date
+}
+
 function normalizeDelivery(raw, carriers) {
-  if (!raw || typeof raw !== "object") return null
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null
   var status = statusFor(raw.status_code)
   var events = []
   if (Array.isArray(raw.events)) {
@@ -155,10 +166,8 @@ function normalizeDelivery(raw, carriers) {
   // Prefer the epoch timestamps: Parcel supplies them when the carrier gave a
   // full date, time and zone, and they are unambiguous. The strings carry no
   // offset, so they only serve as the fallback.
-  var expectedStart = typeof raw.timestamp_expected === "number" && raw.timestamp_expected > 0
-    ? new Date(raw.timestamp_expected * 1000) : parseDate(raw.date_expected)
-  var expectedEnd = typeof raw.timestamp_expected_end === "number" && raw.timestamp_expected_end > 0
-    ? new Date(raw.timestamp_expected_end * 1000) : parseDate(raw.date_expected_end)
+  var expectedStart = dateFromTimestamp(raw.timestamp_expected) || parseDate(raw.date_expected)
+  var expectedEnd = dateFromTimestamp(raw.timestamp_expected_end) || parseDate(raw.date_expected_end)
 
   var carrierCode = trim(raw.carrier_code, MAX_CODE)
   var tracking = trim(raw.tracking_number, MAX_TRACKING)
@@ -217,7 +226,8 @@ function parseResponse(raw, carriers) {
   result.stale = data.stale === true
   result.cached = data.cached === true
   result.mode = trim(data.mode)
-  result.fetchedAt = typeof data.fetchedAt === "number" ? data.fetchedAt * 1000 : 0
+  var fetchedAt = dateFromTimestamp(data.fetchedAt)
+  result.fetchedAt = fetchedAt ? fetchedAt.getTime() : 0
   if (Array.isArray(data.deliveries)) {
     var list = []
     var count = Math.min(data.deliveries.length, MAX_DELIVERIES)
